@@ -250,8 +250,8 @@ def det_seed(*parts) -> int:
 
 def main():
     parser = argparse.ArgumentParser(description="150M Full Evaluation Suite")
-    parser.add_argument("--std_ckpt", type=str, default="checkpoints/standard/v2/tf_1_150M_32k_sft.pt")
-    parser.add_argument("--am_ckpt", type=str, default="checkpoints/anchormass/v2/lb_11_150M_32k_sft.pt")
+    parser.add_argument("--std_ckpt", type=str, default="checkpoints/standard/tf_1_150M_32k_sft.pt")
+    parser.add_argument("--am_ckpt", type=str, default="checkpoints/anchormass/lb_11_150M_32k_sft.pt")
     parser.add_argument("--report_out", type=str, default="logs/evaluation_150M_summary.md")
     parser.add_argument("--ppl_samples", type=int, default=10)
     parser.add_argument("--needle_trials", type=int, default=3)

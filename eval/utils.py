@@ -39,6 +39,7 @@ def load_models(device, dtype, use_sft=True):
     with open(ROOT_DIR / "anchormass/config.yaml") as f:
         full_cfg = yaml.safe_load(f)
 
+    # 1. Standard-150M
     std_cfg = full_cfg["standard_150M"]
     gpt_cfg = GPTConfig(
         vocab_size=std_cfg["VOCAB_SIZE"], dim=std_cfg["DIM"], ff_dim=std_cfg.get("FF_DIM", std_cfg["DIM"] * 4),
@@ -68,6 +69,7 @@ def load_models(device, dtype, use_sft=True):
     expand_standard_rope(standard_model, max_len=300000)
     print(f"  Loaded Standard-150M ({s_ckpt.name})")
 
+    # 2. AnchorMass-150M
     am_cfg_dict = full_cfg["anchormass_150M"]
     am_cfg = AnchorMassConfig.from_dict(am_cfg_dict)
     anchormass_model = AnchorMassForCausalLM(am_cfg).to(device=device, dtype=dtype).eval()

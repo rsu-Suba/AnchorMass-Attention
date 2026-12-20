@@ -385,11 +385,11 @@ def main():
         t_rate = ties / total * 100
 
         md.append("## 1. 自動ブラインド審査 (Pairwise 勝敗・同等率)\n")
-        md.append("| 判定区分 | 件数 | 割合 |")
-        md.append("| :--- | :---: | :---: |")
-        md.append(f"| **完全同等 (TIE)** | **{ties}** | **{t_rate:.1f}%** |")
-        md.append(f"| **AnchorMass 優位 (Win)** | {am_wins} | {a_rate:.1f}% |")
-        md.append(f"| **Standard 優位 (Win)** | {std_wins} | {s_rate:.1f}% |\n")
+        md.append("| 判定区分 | 件数 | 割合 | 意味・解釈 |")
+        md.append("| :--- | :---: | :---: | :--- |")
+        md.append(f"| **完全同等 (TIE)** | **{ties}** | **{t_rate:.1f}%** | 両者の品質が同等レベル（同等判定） |")
+        md.append(f"| **AnchorMass 優位 (Win)** | {am_wins} | {a_rate:.1f}% | AnchorMass の回答が一貫して高評価 |")
+        md.append(f"| **Standard 優位 (Win)** | {std_wins} | {s_rate:.1f}% | Standard の回答が一貫して高評価 |\n")
 
     rep_path = ROOT_DIR / args.report_out
     rep_path.parent.mkdir(parents=True, exist_ok=True)

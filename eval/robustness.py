@@ -230,17 +230,17 @@ def main():
 
         stage_candidates = [
             ("stage1_1k_pretrain",
-             ["checkpoints/standard/standard_150M.pt", "checkpoints/baseline/tf_1_150M.pt"],
-             ["checkpoints/anchormass/anchormass_150M.pt", "checkpoints/anchormass/lb_11_150M.pt"]),
+             ["checkpoints/standard/tf_1_150M.pt", "checkpoints/standard/standard_150M.pt"],
+             ["checkpoints/anchormass/lb_11_150M.pt", "checkpoints/anchormass/anchormass_150M.pt"]),
             ("stage2_4k_warmup",
-             ["checkpoints/standard/standard_150M_4k_warmup.pt", "checkpoints/baseline/tf_1_150M_4k_warmup.pt"],
-             ["checkpoints/anchormass/anchormass_150M_4k_warmup.pt", "checkpoints/anchormass/lb_11_150M_4k_warmup.pt"]),
+             ["checkpoints/standard/tf_1_150M_4k_warmup.pt", "checkpoints/standard/standard_150M_4k_warmup.pt"],
+             ["checkpoints/anchormass/lb_11_150M_4k_warmup.pt", "checkpoints/anchormass/anchormass_150M_4k_warmup.pt"]),
             ("stage3a_32k_sft",
-             ["checkpoints/standard/v2/standard_150M_32k_sft.pt", "checkpoints/baseline/v2/tf_1_150M_32k_sft.pt"],
-             ["checkpoints/anchormass/v2/anchormass_150M_32k_sft.pt", "checkpoints/anchormass/v2/lb_11_150M_32k_sft.pt"]),
+             ["checkpoints/standard/tf_1_150M_32k_sft.pt", "checkpoints/standard/standard_150M_32k_sft.pt"],
+             ["checkpoints/anchormass/lb_11_150M_32k_sft.pt", "checkpoints/anchormass/anchormass_150M_32k_sft.pt"]),
             ("stage3b_chat_sft",
-             ["checkpoints/standard/standard_150M_chat_sft.pt", "checkpoints/baseline/tf_1_150M_chat_sft.pt"],
-             ["checkpoints/anchormass/anchormass_150M_chat_sft.pt", "checkpoints/anchormass/lb_11_150M_chat_sft.pt"]),
+             ["checkpoints/standard/tf_1_150M_chat_sft.pt", "checkpoints/standard/standard_150M_chat_sft.pt"],
+             ["checkpoints/anchormass/lb_11_150M_chat_sft.pt", "checkpoints/anchormass/anchormass_150M_chat_sft.pt"]),
         ]
 
         data["jcommonsenseqa"] = {}
@@ -255,9 +255,9 @@ def main():
 
     if args.eval_ablation:
         print("\n=== Running 5-Way Cache Policy Ablation (8K, 5 depths x 6 trials = 30 paired trials) ===")
-        am_ckpt = ROOT_DIR / "checkpoints/anchormass/v2/anchormass_150M_32k_sft.pt"
+        am_ckpt = ROOT_DIR / "checkpoints/anchormass/lb_11_150M_32k_sft.pt"
         if not am_ckpt.exists():
-            am_ckpt = ROOT_DIR / "checkpoints/anchormass/v2/lb_11_150M_32k_sft.pt"
+            am_ckpt = ROOT_DIR / "checkpoints/anchormass/anchormass_150M_32k_sft.pt"
         data["ablation_5way_n30"] = eval_ablation_5way_n30(sp, args.device, am_ckpt, seed=args.seed)
 
     if args.eval_ppl or args.eval_rope_check:
@@ -274,12 +274,12 @@ def main():
         from scipy.stats import wilcoxon, ttest_rel
 
         dev = torch.device(args.device)
-        s_sft_path = ROOT_DIR / "checkpoints/standard/v2/standard_150M_32k_sft.pt"
+        s_sft_path = ROOT_DIR / "checkpoints/standard/tf_1_150M_32k_sft.pt"
         if not s_sft_path.exists():
-            s_sft_path = ROOT_DIR / "checkpoints/baseline/v2/tf_1_150M_32k_sft.pt"
-        a_sft_path = ROOT_DIR / "checkpoints/anchormass/v2/anchormass_150M_32k_sft.pt"
+            s_sft_path = ROOT_DIR / "checkpoints/standard/standard_150M_32k_sft.pt"
+        a_sft_path = ROOT_DIR / "checkpoints/anchormass/lb_11_150M_32k_sft.pt"
         if not a_sft_path.exists():
-            a_sft_path = ROOT_DIR / "checkpoints/anchormass/v2/lb_11_150M_32k_sft.pt"
+            a_sft_path = ROOT_DIR / "checkpoints/anchormass/anchormass_150M_32k_sft.pt"
         s_sft, _ = load_std_sft(dev, torch.bfloat16, str(s_sft_path))
         a_sft, _ = load_am_sft(dev, torch.bfloat16, str(a_sft_path))
         val_tokens = np.memmap(str(ROOT_DIR / "data/corpus/token/val.bin"), dtype=np.uint16, mode="r")

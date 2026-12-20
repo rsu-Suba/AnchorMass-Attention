@@ -2,10 +2,18 @@ import math
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Optional, Tuple
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.nn.attention.flex_attention import flex_attention, create_block_mask
+
+try:
+    from torch.nn.attention.flex_attention import flex_attention, create_block_mask
+    _FLEX_OK = True
+except Exception:
+    flex_attention = None
+    create_block_mask = None
+    _FLEX_OK = False
 
 
 @dataclass
@@ -35,7 +43,15 @@ class AnchorMassConfig:
     rope_scaling_type: Optional[str] = "dynamic_ntk"
     original_seq_len: int = 1024
     max_position_embeddings: int = 262144
-    eviction_policy: str = "adaptive"  # "adaptive", "merge", "priority", "uniform_merge", "fifo"
+    eviction_policy: str = "adaptive"
+    outlier_mode: str = "selective"
+    maxrel_threshold: float = 2.0
+    use_logn_sdpa: bool = True
+    use_logn_score: bool = True
+    anchor_mode: str = "last"
+    compress_mode: str = "selective"
+    global_rope: bool = True
+    local_heads_ratio: float = 0.5
 
     @classmethod
     def from_dict(cls, d: dict):
@@ -66,6 +82,14 @@ class AnchorMassConfig:
             original_seq_len=d.get("ORIGINAL_SEQ_LEN", 1024),
             max_position_embeddings=d.get("MAX_POSITION_EMBEDDINGS", 262144),
             eviction_policy=d.get("EVICTION_POLICY", "adaptive"),
+            outlier_mode=d.get("OUTLIER_MODE", "selective"),
+            maxrel_threshold=float(d.get("MAXREL_THRESHOLD", 2.0)),
+            use_logn_sdpa=bool(d.get("USE_LOGN_SDPA", True)),
+            use_logn_score=bool(d.get("USE_LOGN_SCORE", True)),
+            anchor_mode=d.get("ANCHOR_MODE", "last"),
+            compress_mode=d.get("COMPRESS_MODE", "selective"),
+            global_rope=bool(d.get("GLOBAL_ROPE", True)),
+            local_heads_ratio=float(d.get("LOCAL_HEADS_RATIO", 0.5)),
         )
 
 
@@ -174,10 +198,11 @@ class AnchorMassAttention(nn.Module):
         self.sink_tokens = getattr(cfg, "sink_tokens", 16)
         self.stride = getattr(cfg, "stride", 4)
 
-        self.local_heads = self.num_heads // 2
+        ratio = float(getattr(cfg, "local_heads_ratio", 0.5))
+        self.local_heads = max(1, min(self.num_heads - 1, int(round(self.num_heads * ratio))))
         self.global_heads = self.num_heads - self.local_heads
-        self.local_kv_heads = max(1, self.num_kv_heads // 2)
-        self.global_kv_heads = max(1, self.num_kv_heads - self.local_kv_heads)
+        self.local_kv_heads = max(1, min(self.num_kv_heads - 1, int(round(self.num_kv_heads * ratio))))
+        self.global_kv_heads = self.num_kv_heads - self.local_kv_heads
 
         self.q_proj = nn.Linear(cfg.dim, cfg.dim, bias=False)
         self.k_proj = nn.Linear(cfg.dim, self.num_kv_heads * self.head_dim, bias=False)
@@ -199,8 +224,16 @@ class AnchorMassAttention(nn.Module):
         self.sim_threshold = getattr(cfg, "sim_threshold", 0.75)
         self.outlier_frac = getattr(cfg, "outlier_frac", 0.125)
         self.comp_per_block = max(1, getattr(cfg, "comp_per_block", 8))
-        self.use_flex = bool(getattr(cfg, "use_flex", False))
+        self.use_flex = bool(getattr(cfg, "use_flex", False)) and _FLEX_OK
         self.hybrid_train_prob = float(getattr(cfg, "hybrid_train_prob", 0.25))
+
+        self.outlier_mode = getattr(cfg, "outlier_mode", "selective")
+        self.maxrel_threshold = float(getattr(cfg, "maxrel_threshold", 2.0))
+        self.use_logn_sdpa = bool(getattr(cfg, "use_logn_sdpa", True))
+        self.use_logn_score = bool(getattr(cfg, "use_logn_score", True))
+        self.anchor_mode = getattr(cfg, "anchor_mode", "last")
+        self.compress_mode = getattr(cfg, "compress_mode", "selective")
+        self.global_rope = bool(getattr(cfg, "global_rope", True))
 
         self._mask_cache: dict = {}
 
@@ -212,6 +245,7 @@ class AnchorMassAttention(nn.Module):
                 return "priority"
         return "merge"
 
+    # 1. 第1段階ブロック圧縮 (Subgroup要約+外れ値 / In-order Top-2K生選別)
     def _selective_block_compress(
         self,
         k: torch.Tensor,
@@ -243,6 +277,7 @@ class AnchorMassAttention(nn.Module):
             out_pos = pos.unsqueeze(0).expand(B, S).contiguous()
             return k.contiguous(), v.contiguous(), n.contiguous(), out_pos
 
+        # Mode A: Priority (ブロック横断 In-order Top-2K 生選別)
         if active_mode == "priority":
             with torch.no_grad():
                 valid = n > 0
@@ -252,7 +287,8 @@ class AnchorMassAttention(nn.Module):
                 vn = F.normalize(v, dim=-1, eps=1e-6)
                 bn = F.normalize(v_bar, dim=-1, eps=1e-6)
                 dist = 1.0 - (vn * bn).sum(dim=-1).clamp(-1.0, 1.0)
-                score_h = v.norm(dim=-1) * (dist + 0.1) * torch.log1p(n.clamp_min(0.0))
+                mass_term = torch.log1p(n.clamp_min(0.0)) if self.use_logn_score else 1.0
+                score_h = v.norm(dim=-1) * (dist + 0.1) * mass_term
                 score_b = torch.where(
                     valid_b,
                     score_h.mean(dim=1),
@@ -268,6 +304,30 @@ class AnchorMassAttention(nn.Module):
             out_n = n.gather(2, idx_h).contiguous()
             return out_k, out_v, out_n, top_idx.contiguous()
 
+        # Mode C: 単純4倍プーリング (アブレーション A2: 外れ値分離も要約選別もなし)
+        if self.compress_mode == "pool4":
+            pool_len = S
+            gsize = math.ceil(L / pool_len)
+            total = pool_len * gsize
+            if total > L:
+                kp = F.pad(k, (0, 0, 0, total - L))
+                vp = F.pad(v, (0, 0, 0, total - L))
+                np_pad = F.pad(n, (0, total - L))
+            else:
+                kp, vp, np_pad = k, v, n
+            kp = kp.view(B, H, pool_len, gsize, D)
+            vp = vp.view(B, H, pool_len, gsize, D)
+            np_pad = np_pad.view(B, H, pool_len, gsize)
+            w = np_pad.clamp_min(0.0)
+            w_sum = w.sum(-1, keepdim=True).clamp_min(1e-6)
+            out_k = (kp * w.unsqueeze(-1)).sum(-2) / w_sum
+            out_v = (vp * w.unsqueeze(-1)).sum(-2) / w_sum
+            out_n = np_pad.sum(-1)
+            pos = (torch.arange(pool_len, device=dev, dtype=torch.long) * gsize).clamp(max=L - 1)
+            out_pos = pos.unsqueeze(0).expand(B, pool_len).contiguous()
+            return out_k.to(k.dtype), out_v.to(v.dtype), out_n, out_pos
+
+        # Mode B: Merge / Adaptive (サブグループ背景平均 + 外れ値分離)
         gsize = math.ceil(L / G)
         total = G * gsize
         if total > L:
@@ -295,7 +355,10 @@ class AnchorMassAttention(nn.Module):
             maxrel = rel.mean(dim=1).amax(dim=-1)  # [B, G]
 
             valid_count = valid.any(dim=1).sum(dim=-1)  # [B, G]
-            emit = ((minsim < self.sim_threshold) | (maxrel > 2.0)) & (valid_count > 1)
+            if self.outlier_mode == "selective":
+                emit = ((minsim < self.sim_threshold) | (maxrel > self.maxrel_threshold)) & (valid_count > 1)
+            else:
+                emit = torch.zeros_like(minsim, dtype=torch.bool)
 
             minidx_h = minidx.unsqueeze(1).expand(B, H, G)
             is_outlier = torch.zeros_like(valid).scatter(
@@ -311,7 +374,17 @@ class AnchorMassAttention(nn.Module):
         vmean = (vg * w_bg.unsqueeze(-1)).sum(-2) / w_bg.sum(-1, keepdim=True).clamp_min(1e-6)
         nsum_bg = w_bg.sum(-1)
 
-        k_anchor = kg.gather(-2, last_bg.unsqueeze(-1).unsqueeze(-1).expand(B, H, G, 1, D)).squeeze(-2)
+        # アンカー Key 選択 (last / mean / maxscore)
+        if self.anchor_mode == "mean":
+            k_anchor = (kg * w_bg.unsqueeze(-1)).sum(-2) / w_bg.sum(-1, keepdim=True).clamp_min(1e-6)
+        elif self.anchor_mode == "maxscore":
+            with torch.no_grad():
+                mass_bg = torch.log1p(w_bg.clamp_min(0.0)) if self.use_logn_score else 1.0
+                score_bg = (vg.norm(dim=-1) * mass_bg) * bg_vf
+                max_bg_idx = score_bg.argmax(dim=-1).unsqueeze(-1).unsqueeze(-1).expand(B, H, G, 1, D)
+            k_anchor = kg.gather(-2, max_bg_idx).squeeze(-2)
+        else:
+            k_anchor = kg.gather(-2, last_bg.unsqueeze(-1).unsqueeze(-1).expand(B, H, G, 1, D)).squeeze(-2)
 
         gidx_d = minidx_h.unsqueeze(-1).unsqueeze(-1).expand(B, H, G, 1, D)
         ef = emit.unsqueeze(1).unsqueeze(-1).float()
@@ -329,6 +402,7 @@ class AnchorMassAttention(nn.Module):
         out_n = torch.stack([nsum_bg, n_extra], dim=-1).view(B, H, S)
         return out_k.contiguous(), out_v.contiguous(), out_n.contiguous(), out_pos
 
+    # 2. ストリーム圧縮ヘルパー
     def _compress_stream(
         self,
         k_raw: torch.Tensor,
@@ -434,6 +508,7 @@ class AnchorMassAttention(nn.Module):
 
         return k_all, v_all, n_all, rep_pos
 
+    # 3. キャッシュ予算管理 (Autograd完全対応・バッチ独立ベクトル化マージ)
     def _enforce_budget(
         self,
         k_all: torch.Tensor,
@@ -450,6 +525,7 @@ class AnchorMassAttention(nn.Module):
         dev = k_all.device
         policy = "priority" if policy_override == "priority" else self.eviction_policy
 
+        # 1) FIFO 破棄ポリシー
         if policy == "fifo":
             return (
                 torch.cat([k_all[:, :, :sink], k_all[:, :, sink + over :]], dim=2),
@@ -457,6 +533,7 @@ class AnchorMassAttention(nn.Module):
                 torch.cat([n_all[:, :, :sink], n_all[:, :, sink + over :]], dim=2),
             )
 
+        # 2) Priority 破棄ポリシー
         if policy == "priority":
             total_cand = L_total - sink
             recent_protect = min(self.max_global_cache // 2, max(1, total_cand - over))
@@ -475,7 +552,8 @@ class AnchorMassAttention(nn.Module):
 
             with torch.no_grad():
                 valid_m = mid_n > 0
-                scores_h = mid_v.norm(dim=-1) * torch.log1p(mid_n.clamp_min(0.0))
+                mass_m = torch.log1p(mid_n.clamp_min(0.0)) if self.use_logn_score else 1.0
+                scores_h = mid_v.norm(dim=-1) * mass_m
                 scores_b = torch.where(
                     valid_m.any(dim=1),
                     scores_h.mean(dim=1),
@@ -497,6 +575,7 @@ class AnchorMassAttention(nn.Module):
                 torch.cat([n_all[:, :, :sink], kept_n, n_all[:, :, mid_end:]], dim=2),
             )
 
+        # 3) マージ系ポリシー ("adaptive", "merge", "score_merge", "uniform_merge")
         is_adaptive = policy in ("adaptive", "adaptive_merge")
         is_uniform = policy == "uniform_merge"
 
@@ -523,7 +602,8 @@ class AnchorMassAttention(nn.Module):
                     span = num_pairs * 2
                     cv = v_all[:, :, sink : sink + span, :]
                     cn = n_all[:, :, sink : sink + span]
-                    slot_e = (cv.norm(dim=-1) * torch.log1p(cn.clamp_min(0.0))).mean(dim=1)  # [B, span]
+                    mass_slot = torch.log1p(cn.clamp_min(0.0)) if self.use_logn_score else 1.0
+                    slot_e = (cv.norm(dim=-1) * mass_slot).mean(dim=1)  # [B, span]
                     pair_e = slot_e[:, 0::2] + slot_e[:, 1::2]  # [B, num_pairs]
                     _, pair_idx = torch.topk(pair_e, k=m, dim=-1, largest=False, sorted=True)  # [B, m]
                 else:
@@ -545,8 +625,10 @@ class AnchorMassAttention(nn.Module):
                 if is_uniform:
                     sa, sb = na.clamp_min(0.0), nb.clamp_min(0.0)
                 else:
-                    sa = va.norm(dim=-1) * torch.log1p(na.clamp_min(0.0))
-                    sb = vb.norm(dim=-1) * torch.log1p(nb.clamp_min(0.0))
+                    mass_a = torch.log1p(na.clamp_min(0.0)) if self.use_logn_score else 1.0
+                    mass_b = torch.log1p(nb.clamp_min(0.0)) if self.use_logn_score else 1.0
+                    sa = va.norm(dim=-1) * mass_a
+                    sb = vb.norm(dim=-1) * mass_b
 
                 w = sb / (sa + sb + 1e-6)
                 only_a = (na > 0) & (nb <= 0)
@@ -577,8 +659,15 @@ class AnchorMassAttention(nn.Module):
             n_all = n_all.gather(2, keep_idx_h)
             over -= m
 
+        if k_all.shape[2] > sink + self.max_global_cache:
+            keep_len = self.max_global_cache
+            k_all = torch.cat([k_all[:, :, :sink], k_all[:, :, -keep_len:]], dim=2)
+            v_all = torch.cat([v_all[:, :, :sink], v_all[:, :, -keep_len:]], dim=2)
+            n_all = torch.cat([n_all[:, :, :sink], n_all[:, :, -keep_len:]], dim=2)
+
         return k_all.contiguous(), v_all.contiguous(), n_all.contiguous()
 
+    # 4. Local / Global Attention 実行ヘルパー
     def _flex_sliding_local(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
         if not (self.use_flex and q.is_cuda):
             return None
@@ -678,12 +767,19 @@ class AnchorMassAttention(nn.Module):
         v_attn = v_glob.repeat_interleave(rep_glob, dim=1)
 
         if n_glob is not None:
-            n_exp = n_glob.repeat_interleave(rep_glob, dim=1).unsqueeze(2)
-            log_n = torch.where(
-                n_exp > 0,
-                torch.log(n_exp.clamp_min(1e-6)).to(q_glob_t.dtype),
-                torch.full_like(n_exp, float("-inf"), dtype=q_glob_t.dtype),
-            )
+            n_exp = n_glob.repeat_interleave(rep_glob, dim=1).unsqueeze(2)  # [B, H_g, 1, S]
+            if self.use_logn_sdpa:
+                log_n = torch.where(
+                    n_exp > 0,
+                    torch.log(n_exp.clamp_min(1e-6)).to(q_glob_t.dtype),
+                    torch.full_like(n_exp, float("-inf"), dtype=q_glob_t.dtype),
+                )
+            else:
+                log_n = torch.where(
+                    n_exp > 0,
+                    torch.zeros_like(n_exp, dtype=q_glob_t.dtype),
+                    torch.full_like(n_exp, float("-inf"), dtype=q_glob_t.dtype),
+                )
         else:
             log_n = torch.zeros((B, H_g, 1, S), device=q_glob_t.device, dtype=q_glob_t.dtype)
 
@@ -721,6 +817,7 @@ class AnchorMassAttention(nn.Module):
             self._mask_cache[key] = mask
         return mask
 
+    # 5. Forward (Decode / Chunked Prefill / 学習時を単一フローに統合)
     def forward(self, x: torch.Tensor, kv_cache=None, offset: int = 0, use_cache: bool = False):
         B, T, _ = x.shape
         dev = x.device
@@ -730,14 +827,18 @@ class AnchorMassAttention(nn.Module):
         k = self.k_proj(x).view(B, T, self.num_kv_heads, self.head_dim)
         v = self.v_proj(x).view(B, T, self.num_kv_heads, self.head_dim)
 
-        cos, sin = self.rope(x, offset=offset)
-        cos, sin = cos.permute(0, 2, 1, 3), sin.permute(0, 2, 1, 3)
-        q = (q * cos) + (rotate_half(q) * sin)
-        k = (k * cos) + (rotate_half(k) * sin)
-
         q_loc, q_glob = q.split([self.local_heads, self.global_heads], dim=2)
         k_loc, k_glob = k.split([self.local_kv_heads, self.global_kv_heads], dim=2)
         v_loc, v_glob = v.split([self.local_kv_heads, self.global_kv_heads], dim=2)
+
+        cos, sin = self.rope(x, offset=offset)
+        cos, sin = cos.permute(0, 2, 1, 3), sin.permute(0, 2, 1, 3)
+        q_loc = (q_loc * cos) + (rotate_half(q_loc) * sin)
+        k_loc = (k_loc * cos) + (rotate_half(k_loc) * sin)
+
+        if self.global_rope:
+            q_glob = (q_glob * cos) + (rotate_half(q_glob) * sin)
+            k_glob = (k_glob * cos) + (rotate_half(k_glob) * sin)
 
         rep_loc = self.local_heads // self.local_kv_heads
         rep_glob = self.global_heads // self.global_kv_heads
@@ -768,6 +869,7 @@ class AnchorMassAttention(nn.Module):
             pv = v_glob_raw.new_zeros((B, self.global_kv_heads, 0, self.head_dim))
             pn = torch.zeros((B, self.global_kv_heads, 0), device=dev, dtype=torch.float32)
 
+        # A. Local Head Attention
         k_loc_t = k_loc_raw.repeat_interleave(rep_loc, dim=1)
         v_loc_t = v_loc_raw.repeat_interleave(rep_loc, dim=1)
         k_loc_c_exp = k_loc_c.repeat_interleave(rep_loc, dim=1) if k_loc_c is not None else None
@@ -782,6 +884,7 @@ class AnchorMassAttention(nn.Module):
         else:
             new_loc_cache = None
 
+        # B. Global Head Attention & Cache 更新
         if not self.use_tome:
             k_full = torch.cat([g_sink_k, k_glob_raw], dim=2) if has_cache else k_glob_raw
             v_full = torch.cat([g_sink_v, v_glob_raw], dim=2) if has_cache else v_glob_raw
@@ -875,6 +978,11 @@ class AnchorMassAttention(nn.Module):
                 ka, va, na = self._enforce_budget(ka, va, na, sink_total, policy_override=active_mode)
                 g_sink_k, g_sink_v = ka[:, :, :sink_total], va[:, :, :sink_total]
                 g_sum_k, g_sum_v, g_n = ka[:, :, sink_total:], va[:, :, sink_total:], na[:, :, sink_total:]
+
+            if g_sum_k is not None and g_sum_k.shape[2] > self.max_global_cache:
+                g_sum_k = g_sum_k[:, :, -self.max_global_cache:].contiguous()
+                g_sum_v = g_sum_v[:, :, -self.max_global_cache:].contiguous()
+                g_n = g_n[:, :, -self.max_global_cache:].contiguous()
 
             new_glob_cache = (g_sink_k, g_sink_v, g_sum_k, g_sum_v, g_n, (pk, pv, pn))
 
@@ -1074,8 +1182,9 @@ class AnchorMassForCausalLM(nn.Module):
             self.reset_session()
 
 
-def build_model(params: dict) -> AnchorMassForCausalLM:
-    return AnchorMassForCausalLM(AnchorMassConfig.from_dict(params))
+def build_model(params) -> AnchorMassForCausalLM:
+    cfg = params if isinstance(params, AnchorMassConfig) else AnchorMassConfig.from_dict(params)
+    return AnchorMassForCausalLM(cfg)
 
 
 def count_params(model: nn.Module) -> dict:

@@ -10,6 +10,12 @@ __pycache__/
 *.bin
 *.pth
 *.onnx
+*.safetensors
+checkpoints/
+data/corpus
+data/corpus/
+data/benchmarks
+data/*.jsonl
 
 # Temporary logs & environments
 .venv/
@@ -17,5 +23,5 @@ venv/
 env/
 *.log
 .DS_Store
-
+runs/
 logs/
